@@ -15,6 +15,7 @@ export type { IUpdateRepository } from "./IUpdateRepository.service";
 export { MockProjectRepository } from "./MockProjectRepository.service";
 export { MockReviewRepository } from "./MockReviewRepository.service";
 export { MockUpdateRepository } from "./MockUpdateRepository.service";
+export { SorobanProjectRepository } from "./SorobanProjectRepository.service";
 export { registry } from "./registry.service";
 export {
   CURRENT_SCHEMA_VERSION,

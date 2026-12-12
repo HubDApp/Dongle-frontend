@@ -13,7 +13,7 @@ import {
   EXPECTED_NETWORK_PASSPHRASE,
   getNetworkLabel,
 } from "@/context/wallet.context";
-import { type ProjectCategory, PROJECT_CATEGORIES } from "@/types/project";
+import { type ProjectCategory } from "@/types/project";
 import type { TransactionPhase } from "@/lib/transaction-progress";
 import { validateStellarAddress, validateContractAddresses } from "@/utils/stellar-address.util";
 import {
@@ -413,17 +413,91 @@ export const sorobanService = {
    * @see {@link getVerificationStatus} to check request status
    * @see {@link getVerificationRequestStatus} for detailed status with context
    */
-  async requestVerification(projectId: string, projectName: string, tier: "BRONZE" | "SILVER" | "GOLD" = "BRONZE") {
+  async requestVerification(
+    projectId: string,
+    projectName: string,
+    tier: "BRONZE" | "SILVER" | "GOLD" = "BRONZE",
+    options: SorobanTransactionOptions = {},
+  ) {
+    let userAddress: string;
     try {
-      let userAddress: string;
+      userAddress = await walletService.getPublicKey();
+    } catch {
+      throw new WalletNotConnectedError();
+    }
+
+    // When a real Verification Registry contract is configured, submit the
+    // request as an on-chain transaction.  Otherwise fall back to the
+    // localStorage-backed service so local development still works.
+    const isPlaceholder =
+      DONGLE_CONTRACTS.VERIFICATION_REGISTRY ===
+      "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+    if (!isPlaceholder) {
       try {
-        userAddress = await walletService.getPublicKey();
-      } catch {
-        userAddress = "unknown";
+        await assertCorrectNetwork();
+
+        const account = await server.getAccount(userAddress);
+        const source = new Account(userAddress, account.sequenceNumber());
+        const verificationContract = new Contract(DONGLE_CONTRACTS.VERIFICATION_REGISTRY);
+
+        const args = [
+          nativeToScVal(projectId),
+          nativeToScVal(projectName),
+          nativeToScVal(tier),
+        ];
+
+        options.onPhaseChange?.("preparing");
+
+        const unsignedTx = new TransactionBuilder(source, {
+          fee: BASE_FEE,
+          networkPassphrase: SOROBAN_CONFIG.NETWORK_PASSPHRASE,
+        })
+          .addOperation(verificationContract.call("request_verification", ...args))
+          .setTimeout(30)
+          .build();
+
+        const preparedTx = await server.prepareTransaction(unsignedTx);
+
+        options.onPhaseChange?.("signing");
+        const signedXdr = await walletService.signTransaction(
+          preparedTx.toXDR(),
+          SOROBAN_CONFIG.NETWORK_PASSPHRASE,
+        );
+
+        options.onPhaseChange?.("submitting");
+        const sendResponse = await server.sendTransaction(
+          TransactionBuilder.fromXDR(signedXdr, SOROBAN_CONFIG.NETWORK_PASSPHRASE),
+        );
+
+        if (sendResponse.status === "ERROR") {
+          throw new TransactionFailedError(
+            "Verification request transaction failed: " +
+              JSON.stringify(sendResponse.errorResult),
+            sendResponse.hash,
+          );
+        }
+
+        await pollTransaction(sendResponse.hash, {
+          onPhaseChange: options.onPhaseChange,
+          signal: options.signal,
+          timeoutMs: options.timeoutMs,
+          intervalMs: options.intervalMs,
+        });
+
+        console.log(
+          `[SorobanService] Verification request submitted on-chain: ${sendResponse.hash}`,
+        );
+        return { hash: sendResponse.hash, status: "SUCCESS" as const };
+      } catch (error) {
+        console.error("[SorobanService] On-chain verification request failed:", error);
+        throw error;
       }
+    }
 
+    // Dev / placeholder fallback — use the localStorage-backed service.
+    try {
       const { verificationService } = await import("./verification.service");
-
       const requestId = await verificationService.submitVerificationRequest(
         projectId,
         projectName,
@@ -432,10 +506,9 @@ export const sorobanService = {
       );
 
       console.log(
-        `[SorobanService] Verification request submitted: ${requestId}`,
+        `[SorobanService] Verification request submitted (localStorage): ${requestId}`,
       );
-
-      return { hash: requestId, status: "SUCCESS" };
+      return { hash: requestId, status: "SUCCESS" as const };
     } catch (error) {
       console.error("[SorobanService] Error requesting verification:", error);
       throw error;
@@ -729,39 +802,31 @@ export const sorobanService = {
   async getProject(projectId: string): Promise<ProjectData | null> {
     try {
       console.log(`[SorobanService] Getting project details for: ${projectId}`);
-      await new Promise((resolve) => setTimeout(resolve, 1000));
 
-      const mockProjects: ProjectData[] = [
-        {
-          id: "soroban-swap",
-          name: "Soroban Swap",
-          category: PROJECT_CATEGORIES.DEFI,
-          description: "Next-generation automated market maker on Soroban.",
-          websiteUrl: "https://soroban-swap.com",
-          githubUrl: "https://github.com/example/soroban-swap",
-          logoUrl: "https://example.com/logo1.png",
-          docsUrl: "https://docs.soroban-swap.com",
-          auditReportUrl: "https://example.com/audit-soroban-swap.pdf",
-          bugBountyUrl: "https://example.com/bounty-soroban-swap",
-          roadmapCid: "",
-          owner: "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H",
-          createdAt: "2024-11-10T00:00:00Z",
-        },
-        {
-          id: "stellar-guardians",
-          name: "Stellar Guardians",
-          category: PROJECT_CATEGORIES.GAMING,
-          description: "A decentralized strategy game with on-chain assets.",
-          websiteUrl: "https://stellar-guardians.com",
-          githubUrl: "https://github.com/example/stellar-guardians",
-          logoUrl: "https://example.com/logo2.png",
-          docsUrl: "https://docs.stellar-guardians.com",
-          owner: "GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGSNFHEYVXM3XOJMDS674CH",
-          createdAt: "2024-09-22T00:00:00Z",
-        },
-      ];
+      // Delegate to the projectService which uses the DataAccessRegistry.
+      // In development this resolves from mockProjects; in production it uses
+      // whatever repository implementation has been registered (e.g. a real
+      // Soroban indexer or API backend).
+      const { projectService } = await import("@/services/project/project.service");
+      const project = await projectService.fetchById(projectId);
 
-      return mockProjects.find((p) => p.id === projectId) ?? null;
+      if (!project) return null;
+
+      return {
+        id: project.id,
+        name: project.name,
+        category: project.primaryCategory,
+        description: project.description,
+        websiteUrl: project.websiteUrl ?? "",
+        githubUrl: project.githubUrl,
+        logoUrl: project.logoUrl ?? "",
+        docsUrl: project.docsUrl ?? "",
+        auditReportUrl: project.auditReportUrl,
+        bugBountyUrl: project.bugBountyUrl,
+        owner: project.ownerAddress ?? "",
+        createdAt: project.createdAt,
+        roadmapCid: project.roadmapCid,
+      };
     } catch (error) {
       console.error("[SorobanService] Error getting project:", error);
       return null;

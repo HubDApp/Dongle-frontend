@@ -7,40 +7,30 @@
  * the admin dashboard.
  *
  * ─── Source of admin truth ───────────────────────────────────────────────────
- * Authorization is driven by the NEXT_PUBLIC_ADMIN_ALLOWLIST environment
- * variable: a comma-separated list of Stellar G… public keys that are
- * permitted admin access.
+ * Authorization is enforced server-side via the `ADMIN_ALLOWLIST` environment
+ * variable (no NEXT_PUBLIC_ prefix — never inlined into the client bundle).
+ * This hook calls `GET /api/admin/me?address=G...` which returns a boolean
+ * without exposing the full list.
  *
- *   Example (.env.local):
- *     NEXT_PUBLIC_ADMIN_ALLOWLIST=GABC...1234,GDEF...5678
+ * The old NEXT_PUBLIC_ADMIN_ALLOWLIST approach inlined all admin keys into
+ * every visitor's JS bundle, which is a minor information disclosure.  This
+ * approach reveals nothing — only the queried wallet learns whether it has
+ * access.
  *
- * The variable is documented in dongle/.env.example.
- *
- * When the list is empty, no wallet is granted access.  When an on-chain
- * admin-role contract is available in the future, replace the ALLOWLIST check
- * with a contract query inside this hook — all admin-gating UI will
- * automatically follow.
+ * API route: /api/admin/me
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
-import { useMemo } from "react";
+import { useState, useEffect } from "react";
 import { useWalletPageGate, type WalletPageGateResult } from "@/hooks/useWalletPageGate";
-
-// Parsed once at module load — NEXT_PUBLIC_* values are inlined at build time.
-const ADMIN_ALLOWLIST: ReadonlySet<string> = new Set(
-  (process.env.NEXT_PUBLIC_ADMIN_ALLOWLIST ?? "")
-    .split(",")
-    .map((k) => k.trim())
-    .filter(Boolean),
-);
 
 export interface AdminAccessResult {
   /** True only when the wallet is connected, on the correct network, and in the allowlist. */
   isAdmin: boolean;
   /**
-   * True while the wallet gate has not yet settled (Freighter availability
-   * check, session restore, or account loading).  Show a loading indicator
-   * instead of an access-denied screen during this window.
+   * True while the admin check hasn't settled yet (wallet gate loading or
+   * the server check in-flight).  Show a loading indicator instead of an
+   * access-denied screen during this window.
    */
   isAdminChecking: boolean;
   /** Forward the full gate result so pages can render per-state wallet panels. */
@@ -49,18 +39,44 @@ export interface AdminAccessResult {
 
 export function useAdminAccess(): AdminAccessResult {
   const gate = useWalletPageGate();
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [isChecking, setIsChecking] = useState(false);
 
-  // The gate is still settling while Freighter availability is unknown (null)
-  // or an existing session is being restored (account-loading).
-  const isAdminChecking = gate.state === "account-loading";
+  useEffect(() => {
+    if (gate.state !== "ready" || !gate.publicKey) {
+      setIsAdmin(false);
+      setIsChecking(gate.state === "account-loading");
+      return;
+    }
 
-  const isAdmin = useMemo(
-    () =>
-      gate.state === "ready" &&
-      gate.publicKey !== null &&
-      ADMIN_ALLOWLIST.has(gate.publicKey),
-    [gate.state, gate.publicKey],
-  );
+    const address = gate.publicKey;
+    setIsChecking(true);
+
+    const controller = new AbortController();
+
+    fetch(`/api/admin/me?address=${encodeURIComponent(address)}`, {
+      signal: controller.signal,
+    })
+      .then((res) => res.json())
+      .then((data: { isAdmin: boolean }) => {
+        setIsAdmin(Boolean(data?.isAdmin));
+      })
+      .catch((err) => {
+        if (err?.name !== "AbortError") {
+          console.error("[useAdminAccess] Failed to verify admin access:", err);
+        }
+        setIsAdmin(false);
+      })
+      .finally(() => {
+        setIsChecking(false);
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [gate.state, gate.publicKey]);
+
+  const isAdminChecking = gate.state === "account-loading" || isChecking;
 
   return { isAdmin, isAdminChecking, gate };
 }

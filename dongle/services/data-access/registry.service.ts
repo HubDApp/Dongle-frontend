@@ -7,8 +7,11 @@
  * Default bindings use mock (in-memory / localStorage) implementations so
  * the app works out-of-the-box during local development and testing.
  *
- * Swap a real backend implementation by calling the corresponding setter
- * once at app initialisation (e.g. in a provider or app entry point):
+ * When real (non-placeholder) Soroban contract IDs are configured, the
+ * SorobanProjectRepository is registered automatically so the app reads
+ * live on-chain data without any extra wiring.
+ *
+ * To override in tests or for custom backends:
  *
  *   import { registry } from "@/services/data-access/registry";
  *   import { ApiProjectRepository } from "@/services/data-access/ApiProjectRepository";
@@ -22,9 +25,22 @@ import { IUpdateRepository } from "./IUpdateRepository.service";
 import { MockProjectRepository } from "./MockProjectRepository.service";
 import { MockReviewRepository } from "./MockReviewRepository.service";
 import { MockUpdateRepository } from "./MockUpdateRepository.service";
+import { SorobanProjectRepository } from "./SorobanProjectRepository.service";
+import {
+  DONGLE_CONTRACTS,
+  DEV_CONTRACT_PLACEHOLDER,
+} from "@/constants/contracts";
+
+/** True when the app is configured with real (deployed) contract IDs. */
+function hasRealContracts(): boolean {
+  return DONGLE_CONTRACTS.PROJECT_REGISTRY !== DEV_CONTRACT_PLACEHOLDER;
+}
 
 class DataAccessRegistry {
-  private _projects: IProjectRepository = new MockProjectRepository();
+  private _projects: IProjectRepository = hasRealContracts()
+    ? new SorobanProjectRepository()
+    : new MockProjectRepository();
+
   private _reviews: IReviewRepository = new MockReviewRepository();
   private _updates: IUpdateRepository = new MockUpdateRepository();
 
